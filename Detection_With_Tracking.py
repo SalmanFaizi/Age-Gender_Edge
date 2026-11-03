@@ -10,11 +10,16 @@ import argparse
 import io
 import json
 import math
+import os
 import queue
+import shutil
 import sys
+import tempfile
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
 from functools import lru_cache
 from pathlib import Path
 
@@ -60,7 +65,12 @@ overlay_tracks = []
 stats = {"fps": 0.0, "t_last": None}
 track_windows = {}
 completed_track_ids = set()
+submitted_track_ids = set()
+processing_done_track_ids = set()
 mivolo_queue = queue.Queue()
+face_detector = None
+mediapipe_module = None
+overlay_faces = []
 
 
 def load_config(path):
@@ -107,6 +117,53 @@ def load_config(path):
     timeout = config.get("mivolo_timeout_seconds", 120)
     if not isinstance(timeout, (int, float)) or timeout <= 0:
         raise ValueError("mivolo_timeout_seconds must be a positive number")
+
+    face_config = config.get("face_detector")
+    if not isinstance(face_config, dict):
+        raise ValueError("face_detector must be an object")
+    model_path = face_config.get("model_path")
+    model_url = face_config.get("model_url")
+    if not isinstance(model_path, str) or not model_path:
+        raise ValueError("face_detector.model_path must be a non-empty path")
+    if not isinstance(model_url, str) or not model_url.startswith(("http://", "https://")):
+        raise ValueError("face_detector.model_url must be an HTTP(S) URL")
+    model_path = Path(model_path).expanduser()
+    if not model_path.is_absolute():
+        model_path = Path(path).resolve().parent / model_path
+    face_config["model_path"] = str(model_path)
+
+    confidence = face_config.get("min_confidence")
+    if type(confidence) not in (int, float) or not 0 < confidence <= 1:
+        raise ValueError("face_detector.min_confidence must be in (0, 1]")
+    detection_confidence = face_config.get("detection_confidence")
+    if (
+        type(detection_confidence) not in (int, float)
+        or not 0 < detection_confidence <= confidence
+    ):
+        raise ValueError(
+            "face_detector.detection_confidence must be in (0, min_confidence]"
+        )
+    for key in ("min_face_size", "min_body_width", "min_body_height"):
+        if type(face_config.get(key)) is not int or face_config[key] < 1:
+            raise ValueError(f"face_detector.{key} must be a positive integer")
+    aspect_ratio = face_config.get("body_aspect_ratio")
+    if (
+        not isinstance(aspect_ratio, list)
+        or len(aspect_ratio) != 2
+        or any(type(value) not in (int, float) or not math.isfinite(value) for value in aspect_ratio)
+        or aspect_ratio[0] <= 0
+        or aspect_ratio[0] > aspect_ratio[1]
+    ):
+        raise ValueError("face_detector.body_aspect_ratio must be [min, max] positive values")
+    for key in ("min_body_frame_area_ratio", "min_sharpness"):
+        value = face_config.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"face_detector.{key} must be a non-negative number")
+    if face_config["min_body_frame_area_ratio"] > 1:
+        raise ValueError("face_detector.min_body_frame_area_ratio must not exceed 1")
+    visible_ratio = face_config.get("min_visible_ratio")
+    if type(visible_ratio) not in (int, float) or not 0 < visible_ratio <= 1:
+        raise ValueError("face_detector.min_visible_ratio must be in (0, 1]")
     return config
 
 
@@ -117,6 +174,124 @@ def point_in_zone(box):
     return cv2.pointPolygonTest(polygon, center, False) >= 0
 
 
+def initialize_face_detector():
+    global face_detector, mediapipe_module
+    face_config = config["face_detector"]
+    model_path = Path(face_config["model_path"])
+    try:
+        import mediapipe as mp
+        from mediapipe.tasks.python import vision
+    except ImportError as exc:
+        raise RuntimeError(
+            "MediaPipe is required for face-quality frame selection; "
+            "install it in the Python environment running this script"
+        ) from exc
+
+    if not model_path.is_file():
+        model_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=model_path.parent,
+                prefix=".face-detector-",
+                delete=False,
+            ) as temporary_file:
+                temporary_path = Path(temporary_file.name)
+                with urllib.request.urlopen(face_config["model_url"], timeout=30) as response:
+                    shutil.copyfileobj(response, temporary_file)
+            if temporary_path.stat().st_size == 0:
+                raise RuntimeError("Downloaded MediaPipe face detector model is empty")
+            os.replace(temporary_path, model_path)
+        except (OSError, urllib.error.URLError) as exc:
+            raise RuntimeError(
+                f"Unable to download the MediaPipe face detector model "
+                f"from {face_config['model_url']}: {exc}"
+            ) from exc
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+
+    face_detector = vision.FaceDetector.create_from_options(
+        vision.FaceDetectorOptions(
+            base_options=mp.tasks.BaseOptions(model_asset_path=str(model_path)),
+            min_detection_confidence=face_config["detection_confidence"],
+        )
+    )
+    mediapipe_module = mp
+    if not args.easy_debug_mode:
+        print(f"Loaded MediaPipe face detector: {model_path}", flush=True)
+
+
+def valid_body_box(box, frame_width, frame_height):
+    face_config = config["face_detector"]
+    x1, y1, x2, y2 = box
+    if x1 < 0 or y1 < 0 or x2 > frame_width or y2 > frame_height:
+        return None
+    width = x2 - x1
+    height = y2 - y1
+    if width < face_config["min_body_width"] or height < face_config["min_body_height"]:
+        return None
+    min_aspect, max_aspect = face_config["body_aspect_ratio"]
+    if not min_aspect <= width / height <= max_aspect:
+        return None
+    if width * height < frame_width * frame_height * face_config["min_body_frame_area_ratio"]:
+        return None
+    return [x1, y1, x2, y2]
+
+
+def assess_frame(frame_bgr, box):
+    """Return the best MiVOLO face candidate and all detected face boxes."""
+    face_config = config["face_detector"]
+    x1, y1, x2, y2 = box
+    body_crop = frame_bgr[y1:y2, x1:x2]
+    rgb_crop = cv2.cvtColor(body_crop, cv2.COLOR_BGR2RGB)
+    mp_image = mediapipe_module.Image(
+        image_format=mediapipe_module.ImageFormat.SRGB,
+        data=rgb_crop,
+    )
+    detections = face_detector.detect(mp_image).detections
+    qualified_faces = []
+    detected_faces = []
+    for detection in detections:
+        face = detection.bounding_box
+        confidence = float(detection.categories[0].score) if detection.categories else 0.0
+        face_x1 = max(0, face.origin_x)
+        face_y1 = max(0, face.origin_y)
+        face_x2 = min(body_crop.shape[1], face.origin_x + face.width)
+        face_y2 = min(body_crop.shape[0], face.origin_y + face.height)
+        if face_x1 >= face_x2 or face_y1 >= face_y2:
+            continue
+        absolute_box = [
+            x1 + face_x1,
+            y1 + face_y1,
+            x1 + face_x2,
+            y1 + face_y2,
+        ]
+        visible_area = (face_x2 - face_x1) * (face_y2 - face_y1)
+        face_crop = body_crop[face_y1:face_y2, face_x1:face_x2]
+        gray_face = cv2.cvtColor(face_crop, cv2.COLOR_BGR2GRAY)
+        sharpness = float(cv2.Laplacian(gray_face, cv2.CV_64F).var())
+        meets_quality = (
+            face.width >= face_config["min_face_size"]
+            and face.height >= face_config["min_face_size"]
+            and confidence >= face_config["min_confidence"]
+            and visible_area >= face.width * face.height * face_config["min_visible_ratio"]
+            and sharpness >= face_config["min_sharpness"]
+        )
+        detected_faces.append((absolute_box, confidence, meets_quality))
+        if not meets_quality:
+            continue
+        qualified_faces.append(
+            (confidence, visible_area, sharpness, absolute_box)
+        )
+    best_face = (
+        max(qualified_faces, key=lambda face: (face[2], face[1], face[0]))
+        if qualified_faces
+        else None
+    )
+    return best_face, detected_faces
+
+
 def post_mivolo():
     while True:
         job = mivolo_queue.get()
@@ -124,11 +299,12 @@ def post_mivolo():
             if job is None:
                 return
             image, box, track_id = job
-            print(
-                f"[mivolo] sending track {track_id}: full-frame JPEG={len(image)} bytes, "
-                f"body_bbox={box}",
-                flush=True,
-            )
+            if not args.easy_debug_mode:
+                print(
+                    f"[mivolo] sending track {track_id}: full-frame JPEG={len(image)} bytes, "
+                    f"body_bbox={box}",
+                    flush=True,
+                )
             response = requests.post(
                 config["mivolo_api_url"],
                 files={"image": ("frame.jpg", io.BytesIO(image), "image/jpeg")},
@@ -136,11 +312,37 @@ def post_mivolo():
                 timeout=config.get("mivolo_timeout_seconds", 120),
             )
             response.raise_for_status()
-            print(f"[mivolo] track {track_id}: {response.json()}")
+            result = response.json()
+            if not isinstance(result, dict):
+                raise ValueError("API response must be a JSON object")
+            if args.easy_debug_mode:
+                processing_done_track_ids.add(track_id)
+                print(
+                    f"[status] ID {track_id}: processing done "
+                    f"(age={result.get('age', 'n/a')}, "
+                    f"gender={result.get('gender', 'n/a')})",
+                    flush=True,
+                )
+            else:
+                print(f"[mivolo] track {track_id}: {result}", flush=True)
         except requests.RequestException as exc:
-            print(f"[mivolo] request failed: {exc}", file=sys.stderr)
+            if args.easy_debug_mode:
+                print(
+                    f"[status] ID {track_id}: processing failed ({exc})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                print(f"[mivolo] request failed: {exc}", file=sys.stderr)
         except ValueError as exc:
-            print(f"[mivolo] server returned invalid JSON: {exc}", file=sys.stderr)
+            if args.easy_debug_mode:
+                print(
+                    f"[status] ID {track_id}: invalid API response ({exc})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                print(f"[mivolo] server returned invalid JSON: {exc}", file=sys.stderr)
         finally:
             mivolo_queue.task_done()
 
@@ -199,7 +401,7 @@ def parse_detections(metadata: dict):
     """
     np_outputs = imx500.get_outputs(metadata, add_batch=True)
     if np_outputs is None:
-        if args.debug:
+        if args.debug and not args.easy_debug_mode:
             debug_log("no-output", "no fresh IMX500 inference output on this camera frame")
         return None
 
@@ -243,7 +445,7 @@ def parse_detections(metadata: dict):
             )
         )
 
-    if args.debug:
+    if args.debug and not args.easy_debug_mode:
         debug_dump(np_outputs, boxes, scores, classes, candidates, rejected)
 
     if not xyxy:
@@ -275,7 +477,7 @@ def update_tracks(metadata: dict):
             items.append((int(x1), int(y1), int(x2), int(y2), int(tid), float(conf), labels[int(cls)]))
     valid_items = [item for item in items if point_in_zone(item[:4])]
     overlay_tracks = valid_items
-    if args.debug:
+    if args.debug and not args.easy_debug_mode:
         excluded = [item for item in items if item not in valid_items]
         visible = [
             {
@@ -301,72 +503,156 @@ def update_tracks(metadata: dict):
 
 
 def collect_track_frames(request, items):
+    global overlay_faces
+    overlay_faces = []
     for window in track_windows.values():
-        window["target_frames"] += 1
         window["missed_frames"] += 1
 
-    frame_bytes = None
+    frame_bgr = None
     if items:
         with MappedArray(request, "main") as mapped:
             # XBGR8888 is exposed as RGBA bytes on the Pi's little-endian CPU.
             frame_bgr = cv2.cvtColor(mapped.array, cv2.COLOR_RGBA2BGR)
-            ok, encoded = cv2.imencode(
-                ".jpg", frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 90]
-            )
-        if not ok:
-            raise RuntimeError("OpenCV failed to encode the full camera frame")
-        frame_bytes = encoded.tobytes()
 
+    frame_height, frame_width = frame_bgr.shape[:2] if frame_bgr is not None else (0, 0)
     for x1, y1, x2, y2, track_id, confidence, _label in items:
-        if track_id in completed_track_ids:
-            continue
         window = track_windows.get(track_id)
+        if window is not None:
+            window["missed_frames"] = 0
+
+        box = valid_body_box((x1, y1, x2, y2), frame_width, frame_height)
+        if box is None:
+            continue
+        face_metrics, detected_faces = assess_frame(frame_bgr, box)
+        overlay_faces.extend(
+            (face_box, track_id, face_confidence)
+            for face_box, face_confidence, meets_quality in detected_faces
+        )
+        if args.debug and not args.easy_debug_mode:
+            debug_log(
+                f"faces-{track_id}",
+                f"track {track_id}: MediaPipe detected {len(detected_faces)} face(s); "
+                f"MiVOLO-quality faces={sum(face[2] for face in detected_faces)}",
+            )
+        if track_id in submitted_track_ids or track_id in completed_track_ids:
+            continue
         if window is None:
             window = {
-                "target_frames": 1,
+                "qualified_frames": 0,
+                "body_frames": 0,
                 "missed_frames": 0,
-                "valid_frames": 0,
                 "best_sample": None,
             }
             track_windows[track_id] = window
-        else:
-            window["missed_frames"] = 0
+        window["body_frames"] += 1
+        if face_metrics is None:
+            continue
+        face_confidence, face_area, sharpness, face_box = face_metrics
+        window["qualified_frames"] += 1
+        frame_area = frame_width * frame_height
+        rank = (
+            min(sharpness, 200.0) / 200.0 * 0.5
+            + min(face_area / (frame_area * 0.01), 1.0) * 0.25
+            + face_confidence * 0.15
+            + confidence * 0.10
+        )
+        if window["best_sample"] is None or rank > window["best_sample"]["rank"]:
+            window["best_sample"] = {
+                "rank": rank,
+                "image": None,
+                "box": box,
+                "face_box": face_box,
+                "sharpness": sharpness,
+                "face_confidence": face_confidence,
+            }
 
-        width, height = config["image_size"]
-        box = [
-            max(0, min(width, x1)),
-            max(0, min(height, y1)),
-            max(0, min(width, x2)),
-            max(0, min(height, y2)),
-        ]
-        area = max(0, box[2] - box[0]) * max(0, box[3] - box[1])
-        sample = (area, confidence, frame_bytes, box)
-        window["valid_frames"] += 1
-        if window["best_sample"] is None or sample[:2] > window["best_sample"][:2]:
-            window["best_sample"] = sample
+    best_samples = [
+        window["best_sample"]
+        for window in track_windows.values()
+        if window["best_sample"] is not None and window["best_sample"]["image"] is None
+    ]
+    if best_samples:
+        ok, encoded = cv2.imencode(
+            ".jpg", frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 95]
+        )
+        if not ok:
+            raise RuntimeError("OpenCV failed to encode the full camera frame")
+        frame_bytes = encoded.tobytes()
+        for sample in best_samples:
+            sample["image"] = frame_bytes
+
+    required_on_loss = math.ceil(args.target_frames * args.minimum_valid_ratio)
+    if args.easy_debug_mode:
+        visible_ids = [item[4] for item in items]
+        if not visible_ids:
+            print("[status] Visible IDs: none", flush=True)
+        else:
+            progress = []
+            for track_id in visible_ids:
+                if track_id in processing_done_track_ids:
+                    state = "processing done"
+                elif track_id in submitted_track_ids:
+                    state = "sent for processing"
+                elif track_id in track_windows:
+                    count = track_windows[track_id]["qualified_frames"]
+                    state = f"collecting frames {count}/{args.target_frames}"
+                else:
+                    state = "waiting for valid body/face frame"
+                progress.append(f"ID {track_id}: {state}")
+            print(
+                f"[status] Visible IDs: {', '.join(map(str, visible_ids))} | "
+                + " | ".join(progress),
+                flush=True,
+            )
 
     for track_id, window in list(track_windows.items()):
-        if window["target_frames"] >= args.target_frames:
-            reason = "target reached"
-        elif window["missed_frames"] > args.track_buffer:
-            reason = "track lost"
-        else:
+        reached_target = window["qualified_frames"] >= args.target_frames
+        lost_track = window["missed_frames"] > args.track_buffer
+        if not reached_target and not lost_track:
             continue
 
-        required = math.ceil(args.target_frames * args.minimum_valid_ratio)
-        if window["valid_frames"] >= required:
-            _area, _confidence, image, box = window["best_sample"]
-            mivolo_queue.put((image, box, track_id))
-            print(
-                f"[mivolo] queued track {track_id} ({reason}): "
-                f"{window['valid_frames']}/{window['target_frames']} valid frames"
+        if reached_target or window["qualified_frames"] >= required_on_loss:
+            sample = window["best_sample"]
+            if sample is None or sample["image"] is None:
+                raise RuntimeError(
+                    f"Track {track_id} reached processing threshold without a best frame"
+                )
+            mivolo_queue.put((sample["image"], sample["box"], track_id))
+            submitted_track_ids.add(track_id)
+            reason = (
+                f"{args.target_frames} qualified frames"
+                if reached_target
+                else "track lost"
             )
+            if args.easy_debug_mode:
+                print(
+                    f"[status] ID {track_id}: sent for processing "
+                    f"({window['qualified_frames']}/{args.target_frames} qualified frames)",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[mivolo] queued track {track_id} ({reason}): "
+                    f"{window['qualified_frames']}/{args.target_frames} qualified frames, "
+                    f"sharpness={sample['sharpness']:.1f}, "
+                    f"face_confidence={sample['face_confidence']:.2f}, "
+                    f"face_bbox={sample['face_box']}"
+                )
         else:
-            print(
-                f"[mivolo] skipped track {track_id} ({reason}): "
-                f"{window['valid_frames']}/{window['target_frames']} valid frames "
-                f"(minimum {required})"
-            )
+            if args.easy_debug_mode:
+                print(
+                    f"[status] ID {track_id}: skipped after track lost "
+                    f"({window['qualified_frames']}/{args.target_frames}; "
+                    f"minimum {required_on_loss})",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[mivolo] skipped track {track_id} (track lost): "
+                    f"{window['qualified_frames']}/{args.target_frames} qualified frames "
+                    f"({window['body_frames']} usable body frames; "
+                    f"minimum {required_on_loss} qualified frames)"
+                )
         completed_track_ids.add(track_id)
         del track_windows[track_id]
 
@@ -378,7 +664,11 @@ def draw(request, stream="main"):
         zone = np.asarray(config["detection_zone"]["points"], dtype=np.int32)
         cv2.polylines(m.array, [zone], True, (255, 0, 0), 2)
         for x1, y1, x2, y2, tid, conf, label in items:
-            color = PALETTE[tid % len(PALETTE)]
+            color = (
+                (0, 255, 0, 255)
+                if tid in submitted_track_ids
+                else (255, 0, 0, 255)
+            )
             cv2.rectangle(m.array, (x1, y1), (x2, y2), color, 2)
 
             text = f"#{tid} {label} {conf:.2f}"
@@ -386,7 +676,35 @@ def draw(request, stream="main"):
             box_h = th + baseline + 4
             top = y1 - box_h if y1 - box_h >= 0 else y1  # put label inside box if no room above
             cv2.rectangle(m.array, (x1, top), (x1 + tw + 4, top + box_h), color, cv2.FILLED)
-            cv2.putText(m.array, text, (x1 + 2, top + th + 1), FONT, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+            cv2.putText(
+                m.array,
+                text,
+                (x1 + 2, top + th + 1),
+                FONT,
+                0.5,
+                (255, 255, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+
+        if args.show_face:
+            for (x1, y1, x2, y2), track_id, confidence in overlay_faces:
+                color = (
+                    (0, 255, 0, 255)
+                    if track_id in submitted_track_ids
+                    else (255, 0, 0, 255)
+                )
+                cv2.rectangle(m.array, (x1, y1), (x2, y2), color, 2)
+                cv2.putText(
+                    m.array,
+                    f"face #{track_id} {confidence:.2f}",
+                    (x1, max(14, y1 - 5)),
+                    FONT,
+                    0.45,
+                    color,
+                    1,
+                    cv2.LINE_AA,
+                )
 
         cv2.putText(m.array, f"tracks: {len(items)}   {stats['fps']:.1f} fps", (10, 22), FONT, 0.6, (0, 255, 255), 2)
 
@@ -455,9 +773,19 @@ def get_args():
     parser.add_argument("--match-thresh", type=float, default=0.8, help="ByteTrack: matching threshold")
     parser.add_argument("--headless", action="store_true", help="No preview window; print tracks to the console")
     parser.add_argument(
+        "--show-face",
+        action="store_true",
+        help="Draw MediaPipe face boxes and track IDs on the preview",
+    )
+    parser.add_argument(
         "--debug",
         action="store_true",
         help="Print model, camera-frame detection, tracking and zone diagnostics",
+    )
+    parser.add_argument(
+        "--easy-debug-mode",
+        action="store_true",
+        help="Show concise per-track visibility, frame collection and processing status",
     )
     parser.add_argument("--target-frames", type=int, default=20, help="Inference frames collected per track")
     parser.add_argument(
@@ -514,7 +842,7 @@ if __name__ == "__main__":
         print(f"None of {args.classes} found in the model labels", file=sys.stderr)
         sys.exit(1)
 
-    if args.debug:
+    if args.debug and not args.easy_debug_mode:
         print(
             f"[debug] startup: model={args.model or config['models'][config['model_type']]!r} "
             f"model_type={config['model_type']!r}, classes={args.classes}, "
@@ -536,6 +864,12 @@ if __name__ == "__main__":
         frame_rate=int(fps),
     )
 
+    try:
+        initialize_face_detector()
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"Unable to initialize MediaPipe face detector: {exc}", file=sys.stderr)
+        sys.exit(1)
+
     mivolo_thread = threading.Thread(target=post_mivolo, daemon=True, name="mivolo-uploader")
     mivolo_thread.start()
     picam2 = Picamera2(imx500.camera_num)
@@ -556,7 +890,7 @@ if __name__ == "__main__":
     try:
         while True:
             time.sleep(1)
-            if args.headless:
+            if args.headless and not args.easy_debug_mode:
                 print(f"{stats['fps']:.1f} fps | active track ids: {[t[4] for t in overlay_tracks]}")
     except KeyboardInterrupt:
         pass
@@ -565,3 +899,4 @@ if __name__ == "__main__":
         mivolo_queue.join()
         mivolo_queue.put(None)
         mivolo_thread.join()
+        face_detector.close()

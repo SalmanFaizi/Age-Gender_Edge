@@ -6,6 +6,9 @@
   "edge_function_url": "http://127.0.0.1:9",
   "pi_inference": {
     "model_id": "iitolstykh/mivolo_v2",
+    "model_backend": "onnx",
+    "pytorch_model_path": "iitolstykh/mivolo_v2",
+    "onnx_model_path": "mivolo_v2_split.onnx",
     "results_file": "predictions.xlsx",
     "images_dir": "prediction_images",
     "num_threads": 2,
@@ -13,7 +16,14 @@
     "retention_days": 7,
     "retention_check_interval_seconds": 3600,
     "maintenance_db": "mivolo_maintenance.sqlite3",
+    "batch_face_detection_enabled": false,
+    "batch_results_file": "predictions_batch.xlsx",
+    "batch_images_dir": "prediction_batch_images",
+    "batch_maintenance_db": "mivolo_batch_maintenance.sqlite3",
     "face_detector": {
+      "mediapipe": true,
+      "yolo": false,
+      "opencv": false,
       "model_path": "yolov11n-face.pt",
       "confidence": 0.25,
       "image_size": 640

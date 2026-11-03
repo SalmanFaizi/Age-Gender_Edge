@@ -1,0 +1,6 @@
+# Model weights and exported model assets are kept outside Git.
+*.onnx
+*.onnx.data
+*.pt
+*.rpk
+*.task

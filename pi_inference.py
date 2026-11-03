@@ -8,6 +8,8 @@ import sys
 import tempfile
 import time
 import uuid
+import urllib.error
+import urllib.request
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -45,6 +47,14 @@ def _config_value(name: str, expected_type: type, default):
 
 
 MODEL_ID = _config_value("model_id", str, "iitolstykh/mivolo_v2")
+MODEL_BACKEND = _config_value("model_backend", str, "pytorch").lower()
+PYTORCH_MODEL_PATH = _config_value("pytorch_model_path", str, MODEL_ID)
+ONNX_MODEL_PATH_VALUE = _config_value(
+    "onnx_model_path",
+    str,
+    "mivolo_v2_multitask.onnx",
+)
+ONNX_MODEL_PATH = Path(ONNX_MODEL_PATH_VALUE)
 RESULTS_FILE = Path(_config_value("results_file", str, "predictions.xlsx"))
 IMAGES_DIR = Path(_config_value("images_dir", str, "prediction_images"))
 NUM_THREADS = _config_value("num_threads", int, 2)
@@ -55,21 +65,61 @@ MAINTENANCE_DB = Path(_config_value("maintenance_db", str, "mivolo_maintenance.s
 face_detector_config = server_config.get("face_detector", {})
 if not isinstance(face_detector_config, dict):
     raise RuntimeError(f"pi_inference.face_detector in {CONFIG_FILE} must be an object")
+FACE_DETECTOR_OPTIONS = {
+    name: face_detector_config.get(name, default)
+    for name, default in (
+        ("mediapipe", True),
+        ("yolo", False),
+        ("opencv", False),
+    )
+}
+if any(type(enabled) is not bool for enabled in FACE_DETECTOR_OPTIONS.values()):
+    raise RuntimeError(
+        f"pi_inference.face_detector.{', '.join(FACE_DETECTOR_OPTIONS)} "
+        f"in {CONFIG_FILE} must be booleans"
+    )
+selected_face_detectors = [
+    name for name, enabled in FACE_DETECTOR_OPTIONS.items() if enabled
+]
+if len(selected_face_detectors) != 1:
+    raise RuntimeError(
+        f"Enable exactly one face detector in pi_inference.face_detector "
+        f"in {CONFIG_FILE}: {', '.join(FACE_DETECTOR_OPTIONS)}"
+    )
+FACE_DETECTOR = selected_face_detectors[0]
 FACE_MODEL_PATH = Path(face_detector_config.get("model_path", "yolov11n-face.pt"))
 FACE_CONFIDENCE = face_detector_config.get("confidence", 0.25)
 FACE_IMAGE_SIZE = face_detector_config.get("image_size", 640)
+MEDIAPIPE_MODEL_PATH = (
+    Path.home()
+    / ".cache"
+    / "mediapipe"
+    / "face_detector"
+    / "blaze_face_short_range.tflite"
+)
+MEDIAPIPE_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/face_detector/"
+    "blaze_face_short_range/float16/1/blaze_face_short_range.tflite"
+)
 if type(FACE_CONFIDENCE) not in (int, float) or not 0 < FACE_CONFIDENCE <= 1:
     raise RuntimeError("pi_inference.face_detector.confidence must be in (0, 1]")
 if type(FACE_IMAGE_SIZE) is not int or FACE_IMAGE_SIZE < 1:
     raise RuntimeError("pi_inference.face_detector.image_size must be a positive integer")
+if MODEL_BACKEND not in {"pytorch", "onnx"}:
+    raise RuntimeError(
+        f"pi_inference.model_backend in {CONFIG_FILE} must be 'pytorch' or 'onnx'"
+    )
+if not MODEL_ID or not PYTORCH_MODEL_PATH.strip() or not ONNX_MODEL_PATH_VALUE.strip():
+    raise RuntimeError(
+        f"model_id, pytorch_model_path, and onnx_model_path in {CONFIG_FILE} must not be empty"
+    )
 if (
-    not MODEL_ID
-    or NUM_THREADS < 1
+    NUM_THREADS < 1
     or MAX_QUEUE_SIZE < 1
     or RETENTION_DAYS < 1
     or RETENTION_CHECK_INTERVAL < 1
 ):
-    raise RuntimeError("model_id, thread/queue sizes, and retention settings must be positive")
+    raise RuntimeError("thread/queue sizes and retention settings must be positive")
 if not RESULTS_FILE.is_absolute():
     RESULTS_FILE = BASE_DIR / RESULTS_FILE
 if not IMAGES_DIR.is_absolute():
@@ -78,6 +128,8 @@ if not MAINTENANCE_DB.is_absolute():
     MAINTENANCE_DB = BASE_DIR / MAINTENANCE_DB
 if not FACE_MODEL_PATH.is_absolute():
     FACE_MODEL_PATH = BASE_DIR / FACE_MODEL_PATH
+if not ONNX_MODEL_PATH.is_absolute():
+    ONNX_MODEL_PATH = BASE_DIR / ONNX_MODEL_PATH
 BASE_HEADERS = [
     "timestamp_utc",
     "body_bbox",
@@ -108,6 +160,7 @@ IMAGE_COLUMNS = {"frame": "frame_image", "body": "body_image", "face": "face_ima
 model = None
 model_config = None
 image_processor = None
+ONNX_MODEL_FORMAT = None
 inference_lock = Lock()
 excel_lock = Lock()
 prediction_queue = queue.Queue(maxsize=MAX_QUEUE_SIZE)
@@ -129,39 +182,76 @@ class PredictionJob:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global model, model_config, image_processor, prediction_worker, retention_worker
-    global face_yolo_model
+    global model, model_config, image_processor, ONNX_MODEL_FORMAT
+    global prediction_worker, retention_worker
 
     torch.set_num_threads(NUM_THREADS)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    dtype = torch.float16 if device.type == "cuda" else torch.float32
-
-    model_config = AutoConfig.from_pretrained(MODEL_ID, trust_remote_code=True)
-    model = AutoModelForImageClassification.from_pretrained(
-        MODEL_ID,
+    _initialize_face_detector(FACE_DETECTOR)
+    model_config = AutoConfig.from_pretrained(
+        PYTORCH_MODEL_PATH,
         trust_remote_code=True,
-        torch_dtype=dtype,
-    ).to(device)
-    model.eval()
-    image_processor = AutoImageProcessor.from_pretrained(MODEL_ID, trust_remote_code=True)
-    if FACE_MODEL_PATH.is_file():
-        try:
-            face_yolo_model = YOLO(str(FACE_MODEL_PATH))
-            print(f"Loaded YOLO face detector: {FACE_MODEL_PATH}", flush=True)
-        except (OSError, RuntimeError, ValueError) as exc:
-            face_yolo_model = None
-            print(
-                f"Unable to load YOLO face detector {FACE_MODEL_PATH}: {exc}; "
-                "using Haar cascade fallback.",
-                file=sys.stderr,
-                flush=True,
-            )
+    )
+    image_processor = AutoImageProcessor.from_pretrained(
+        PYTORCH_MODEL_PATH,
+        trust_remote_code=True,
+    )
+    if MODEL_BACKEND == "pytorch":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        dtype = torch.float16 if device.type == "cuda" else torch.float32
+        model = AutoModelForImageClassification.from_pretrained(
+            PYTORCH_MODEL_PATH,
+            trust_remote_code=True,
+            torch_dtype=dtype,
+        ).to(device)
+        model.eval()
+        print(f"Loaded PyTorch MiVOLO model: {PYTORCH_MODEL_PATH}", flush=True)
     else:
-        face_yolo_model = None
+        if not ONNX_MODEL_PATH.is_file():
+            raise FileNotFoundError(f"ONNX model file not found: {ONNX_MODEL_PATH}")
+        try:
+            import onnxruntime as ort
+        except ImportError as exc:
+            raise RuntimeError(
+                "ONNX backend selected but onnxruntime is not installed"
+            ) from exc
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = NUM_THREADS
+        model = ort.InferenceSession(
+            str(ONNX_MODEL_PATH),
+            sess_options=options,
+            providers=["CPUExecutionProvider"],
+        )
+        inputs = model.get_inputs()
+        outputs = {output.name: output for output in model.get_outputs()}
+        input_names = {item.name for item in inputs}
+        output_names = set(outputs)
+        if input_names == {"input"} and {"gender_logits", "age_output"} <= output_names:
+            if inputs[0].shape != [1, 6, 384, 384]:
+                raise RuntimeError(
+                    "Combined-input ONNX model must accept [1, 6, 384, 384]; "
+                    f"received {inputs[0].shape}"
+                )
+            ONNX_MODEL_FORMAT = "combined_logits"
+        elif (
+            input_names == {"faces_input", "body_input"}
+            and {"age", "gender_classes"} <= output_names
+        ):
+            for input_info in inputs:
+                if input_info.shape[-3:] != [3, 384, 384]:
+                    raise RuntimeError(
+                        f"Split-input ONNX tensor {input_info.name!r} must end in "
+                        f"[3, 384, 384]; received {input_info.shape}"
+                    )
+            ONNX_MODEL_FORMAT = "split_classes"
+        else:
+            raise RuntimeError(
+                "Unsupported ONNX model contract. Supported contracts are "
+                "input [1,6,384,384] -> gender_logits, age_output or "
+                "faces_input/body_input [N,3,384,384] -> age, gender_classes; "
+                f"received inputs={sorted(input_names)}, outputs={sorted(output_names)}"
+            )
         print(
-            f"YOLO face detector weights not found at {FACE_MODEL_PATH}; "
-            "using Haar cascade fallback.",
-            file=sys.stderr,
+            f"Loaded ONNX MiVOLO model ({ONNX_MODEL_FORMAT}): {ONNX_MODEL_PATH}",
             flush=True,
         )
     _migrate_legacy_workbook()
@@ -186,29 +276,107 @@ async def lifespan(_: FastAPI):
         retention_worker.join()
         prediction_queue.put(None)
         prediction_worker.join()
+        if face_mediapipe_detector is not None:
+            face_mediapipe_detector.close()
 
 
 app = FastAPI(title="MiVOLO Age and Gender API", lifespan=lifespan)
 face_yolo_model = None
-face_detector = None
-if hasattr(cv2, "CascadeClassifier"):
-    candidate_detector = cv2.CascadeClassifier(
-        os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
-    )
-    if not candidate_detector.empty():
-        face_detector = candidate_detector
-    else:
+face_mediapipe_detector = None
+face_opencv_detector = None
+mediapipe_module = None
+
+
+def _download_mediapipe_model() -> None:
+    MEDIAPIPE_MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=MEDIAPIPE_MODEL_PATH.parent,
+            prefix=".face-detector-",
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            with urllib.request.urlopen(MEDIAPIPE_MODEL_URL, timeout=30) as response:
+                shutil.copyfileobj(response, temporary_file)
+        if temporary_path.stat().st_size == 0:
+            raise RuntimeError("Downloaded MediaPipe face detector model is empty")
+        os.replace(temporary_path, MEDIAPIPE_MODEL_PATH)
+    except (OSError, urllib.error.URLError) as exc:
+        raise RuntimeError(
+            f"Unable to download the MediaPipe face detector model from "
+            f"{MEDIAPIPE_MODEL_URL}: {exc}"
+        ) from exc
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+def _initialize_face_detector(detector_name: str) -> None:
+    global face_yolo_model, face_mediapipe_detector, face_opencv_detector
+    global mediapipe_module
+
+    if detector_name == "mediapipe":
+        try:
+            import mediapipe as mp
+            from mediapipe.tasks.python import vision
+        except ImportError as exc:
+            raise RuntimeError(
+                "MediaPipe is selected but is not installed in this Python environment"
+            ) from exc
+        if not MEDIAPIPE_MODEL_PATH.is_file():
+            _download_mediapipe_model()
+        face_mediapipe_detector = vision.FaceDetector.create_from_options(
+            vision.FaceDetectorOptions(
+                base_options=mp.tasks.BaseOptions(
+                    model_asset_path=str(MEDIAPIPE_MODEL_PATH)
+                ),
+                min_detection_confidence=FACE_CONFIDENCE,
+            )
+        )
+        mediapipe_module = mp
         print(
-            "Warning: OpenCV's frontal face cascade could not be loaded; "
-            "age-gender inference will use the body-only fallback.",
+            f"Loaded MediaPipe face detector: {MEDIAPIPE_MODEL_PATH}",
             flush=True,
         )
-else:
-    print(
-        "Warning: this OpenCV build has no CascadeClassifier; "
-        "age-gender inference will use the body-only fallback.",
-        flush=True,
-    )
+    elif detector_name == "yolo":
+        if not FACE_MODEL_PATH.is_file():
+            raise FileNotFoundError(
+                f"YOLO face detector weights not found at {FACE_MODEL_PATH}"
+            )
+        face_yolo_model = YOLO(str(FACE_MODEL_PATH))
+        print(f"Loaded YOLO face detector: {FACE_MODEL_PATH}", flush=True)
+    elif detector_name == "opencv":
+        if not hasattr(cv2, "CascadeClassifier"):
+            raise RuntimeError("This OpenCV build has no CascadeClassifier")
+        cascade_path = os.path.join(
+            cv2.data.haarcascades,
+            "haarcascade_frontalface_default.xml",
+        )
+        face_opencv_detector = cv2.CascadeClassifier(cascade_path)
+        if face_opencv_detector.empty():
+            raise RuntimeError(f"Unable to load OpenCV face cascade: {cascade_path}")
+        print(f"Loaded OpenCV face detector: {cascade_path}", flush=True)
+    else:
+        raise ValueError(f"Unsupported face detector: {detector_name}")
+
+
+def _face_crop_from_local_box(
+    image: np.ndarray,
+    body_bbox: Tuple[int, int, int, int],
+    local_box: Tuple[int, int, int, int],
+) -> Tuple[Optional[np.ndarray], Optional[List[int]]]:
+    x1, y1, x2, y2 = body_bbox
+    body_region = image[y1:y2, x1:x2]
+    face_x1, face_y1, face_x2, face_y2 = local_box
+    face_x1 = max(0, min(body_region.shape[1], face_x1))
+    face_x2 = max(0, min(body_region.shape[1], face_x2))
+    face_y1 = max(0, min(body_region.shape[0], face_y1))
+    face_y2 = max(0, min(body_region.shape[0], face_y2))
+    if face_x1 >= face_x2 or face_y1 >= face_y2:
+        return None, None
+    abs_box = [x1 + face_x1, y1 + face_y1, x1 + face_x2, y1 + face_y2]
+    return image[abs_box[1]:abs_box[3], abs_box[0]:abs_box[2]], abs_box
 
 
 def _parse_bbox(value: str, image_width: int, image_height: int) -> Tuple[int, int, int, int]:
@@ -257,64 +425,79 @@ def _detect_face(
 ) -> Tuple[Optional[np.ndarray], Optional[List[int]]]:
     x1, y1, x2, y2 = body_bbox
     body_region = image[y1:y2, x1:x2]
-    if face_yolo_model is not None:
-        try:
-            results = face_yolo_model.predict(
-                source=body_region,
-                conf=FACE_CONFIDENCE,
-                imgsz=FACE_IMAGE_SIZE,
-                verbose=False,
-                device="cpu",
-            )
-            if results and results[0].boxes is not None and len(results[0].boxes):
-                boxes = results[0].boxes.xyxy.cpu().numpy()
-                face_x1, face_y1, face_x2, face_y2 = (
-                    int(round(value))
-                    for value in max(
-                        boxes,
-                        key=lambda box: max(0, box[2] - box[0]) * max(0, box[3] - box[1]),
-                    )
-                )
-                face_x1 = max(0, min(body_region.shape[1], face_x1))
-                face_x2 = max(0, min(body_region.shape[1], face_x2))
-                face_y1 = max(0, min(body_region.shape[0], face_y1))
-                face_y2 = max(0, min(body_region.shape[0], face_y2))
-                if face_x1 < face_x2 and face_y1 < face_y2:
-                    abs_box = [x1 + face_x1, y1 + face_y1, x1 + face_x2, y1 + face_y2]
-                    return image[abs_box[1]:abs_box[3], abs_box[0]:abs_box[2]], abs_box
-        except Exception as exc:
-            print(
-                f"YOLO face detection failed; trying Haar cascade: {exc}",
-                file=sys.stderr,
-                flush=True,
-            )
+    if FACE_DETECTOR == "mediapipe":
+        if face_mediapipe_detector is None or mediapipe_module is None:
+            raise RuntimeError("MediaPipe face detector is not initialized")
+        image_rgb = cv2.cvtColor(body_region, cv2.COLOR_BGR2RGB)
+        mp_image = mediapipe_module.Image(
+            image_format=mediapipe_module.ImageFormat.SRGB,
+            data=image_rgb,
+        )
+        detections = face_mediapipe_detector.detect(mp_image).detections
+        if not detections:
+            return None, None
+        box = max(
+            (detection.bounding_box for detection in detections),
+            key=lambda item: item.width * item.height,
+        )
+        local_box = (
+            box.origin_x,
+            box.origin_y,
+            box.origin_x + box.width,
+            box.origin_y + box.height,
+        )
+    elif FACE_DETECTOR == "yolo":
+        if face_yolo_model is None:
+            raise RuntimeError("YOLO face detector is not initialized")
+        results = face_yolo_model.predict(
+            source=body_region,
+            conf=FACE_CONFIDENCE,
+            imgsz=FACE_IMAGE_SIZE,
+            verbose=False,
+            device="cpu",
+        )
+        if not results or results[0].boxes is None or not len(results[0].boxes):
+            return None, None
+        box = max(
+            results[0].boxes.xyxy.cpu().numpy(),
+            key=lambda item: max(0, item[2] - item[0])
+            * max(0, item[3] - item[1]),
+        )
+        local_box = tuple(int(round(value)) for value in box)
+    elif FACE_DETECTOR == "opencv":
+        if face_opencv_detector is None:
+            raise RuntimeError("OpenCV face detector is not initialized")
+        gray = cv2.cvtColor(body_region, cv2.COLOR_BGR2GRAY)
+        faces = face_opencv_detector.detectMultiScale(
+            gray,
+            scaleFactor=1.1,
+            minNeighbors=5,
+            minSize=(24, 24),
+        )
+        if len(faces) == 0:
+            return None, None
+        face_x, face_y, face_width, face_height = (
+            int(value)
+            for value in max(faces, key=lambda item: item[2] * item[3])
+        )
+        local_box = (
+            face_x,
+            face_y,
+            face_x + face_width,
+            face_y + face_height,
+        )
+    else:
+        raise RuntimeError(f"Unsupported face detector: {FACE_DETECTOR}")
 
-    if face_detector is None:
-        return None, None
-
-    gray = cv2.cvtColor(body_region, cv2.COLOR_BGR2GRAY)
-    faces = face_detector.detectMultiScale(
-        gray,
-        scaleFactor=1.1,
-        minNeighbors=5,
-        minSize=(24, 24),
-    )
-    if len(faces) == 0:
-        return None, None
-
-    face_x, face_y, face_width, face_height = (
-        int(value)
-        for value in max(faces, key=lambda box: box[2] * box[3])
-    )
-    abs_x1, abs_y1 = x1 + face_x, y1 + face_y
-    abs_x2, abs_y2 = abs_x1 + face_width, abs_y1 + face_height
-    return image[abs_y1:abs_y2, abs_x1:abs_x2], [abs_x1, abs_y1, abs_x2, abs_y2]
+    return _face_crop_from_local_box(image, body_bbox, local_box)
 
 
 def _prepare_input(crop: np.ndarray) -> torch.Tensor:
     crop_rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
     inputs = image_processor(images=[crop_rgb])["pixel_values"]
-    return inputs.to(device=model.device, dtype=model.dtype)
+    if MODEL_BACKEND == "pytorch":
+        return inputs.to(device=model.device, dtype=model.dtype)
+    return inputs
 
 
 def _encode_jpeg(image: np.ndarray) -> bytes:
@@ -794,17 +977,70 @@ def _process_prediction(job: PredictionJob):
         face_model_crop = face_crop if face_crop is not None else np.zeros_like(body_crop)
         faces_input = _prepare_input(face_model_crop)
         inference_start = time.perf_counter()
-        with inference_lock, torch.inference_mode():
-            output = model(faces_input=faces_input, body_input=body_input)
+        with inference_lock:
+            if MODEL_BACKEND == "pytorch":
+                with torch.inference_mode():
+                    output = model(faces_input=faces_input, body_input=body_input)
+            elif ONNX_MODEL_FORMAT == "combined_logits":
+                model_input = torch.cat((faces_input, body_input), dim=1)
+                outputs = model.run(
+                    None,
+                    {model.get_inputs()[0].name: model_input.cpu().numpy()},
+                )
+            else:
+                outputs = model.run(
+                    None,
+                    {
+                        "faces_input": faces_input.cpu().numpy(),
+                        "body_input": body_input.cpu().numpy(),
+                    },
+                )
         inference_seconds = time.perf_counter() - inference_start
 
-        age = output.age_output[0].item()
-        gender_index = output.gender_class_idx[0].item()
+        if MODEL_BACKEND == "pytorch":
+            age = output.age_output[0].item()
+            gender_index = output.gender_class_idx[0].item()
+            gender_probability = output.gender_probs[0].item()
+        elif ONNX_MODEL_FORMAT == "combined_logits":
+            output_by_name = {
+                output_info.name: value
+                for output_info, value in zip(model.get_outputs(), outputs)
+            }
+            gender_logits = np.asarray(
+                output_by_name["gender_logits"],
+                dtype=np.float64,
+            ).reshape(-1)
+            if gender_logits.size != 2:
+                raise ValueError(
+                    "ONNX model returned invalid gender_logits; expected two classes"
+                )
+            gender_scores = np.exp(gender_logits - np.max(gender_logits))
+            gender_probs = gender_scores / gender_scores.sum()
+            gender_index = int(np.argmax(gender_probs))
+            raw_age = float(np.asarray(output_by_name["age_output"]).reshape(-1)[0])
+            age = (
+                raw_age * (model_config.max_age - model_config.min_age)
+                + model_config.avg_age
+            )
+            gender_probability = float(gender_probs[gender_index])
+        else:
+            output_by_name = {
+                output_info.name: value
+                for output_info, value in zip(model.get_outputs(), outputs)
+            }
+            age_values = np.asarray(output_by_name["age"]).reshape(-1)
+            gender_values = np.asarray(output_by_name["gender_classes"]).reshape(-1)
+            if age_values.size != 1 or gender_values.size != 1:
+                raise ValueError(
+                    "Split-input ONNX model must return one age and gender class per request"
+                )
+            age = float(age_values[0])
+            gender_index = int(gender_values[0])
+            gender_probability = None
         gender_labels = model_config.gender_id2label
         gender = gender_labels.get(gender_index, gender_labels.get(str(gender_index)))
         if gender is None:
             raise ValueError(f"No gender label configured for class index {gender_index}")
-        gender_probability = output.gender_probs[0].item()
     except HTTPException:
         raise
     except (OSError, RuntimeError, ValueError, KeyError) as exc:
