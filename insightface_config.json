@@ -1,0 +1,17 @@
+{
+  "pi_inference": {
+    "results_file": "predictions_insightface.xlsx",
+    "images_dir": "prediction_images_insightface",
+    "num_threads": 2,
+    "max_queue_size": 15,
+    "retention_days": 7,
+    "retention_check_interval_seconds": 3600,
+    "maintenance_db": "insightface_maintenance.sqlite3"
+  },
+  "insightface": {
+    "model_name": "buffalo_l",
+    "detection_size": [640, 640],
+    "detection_threshold": 0.5,
+    "providers": ["CPUExecutionProvider"]
+  }
+}

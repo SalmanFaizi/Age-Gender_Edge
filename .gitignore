@@ -2,5 +2,20 @@
 *.onnx
 *.onnx.data
 *.pt
-*.rpk
 *.task
+
+# Never commit runtime secrets or local environments.
+.env
+device.env
+.venv/
+__pycache__/
+*.sqlite3
+*.db
+
+# Local runtime and generated artifacts.
+*.pyc
+prediction_images*/
+prediction_images/
+prediction_images_insightface/
+prediction_batch_images/
+2026-*/

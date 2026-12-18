@@ -21,12 +21,16 @@
     "batch_images_dir": "prediction_batch_images",
     "batch_maintenance_db": "mivolo_batch_maintenance.sqlite3",
     "face_detector": {
+      "enabled": false,
       "mediapipe": true,
       "yolo": false,
       "opencv": false,
       "model_path": "yolov11n-face.pt",
       "confidence": 0.25,
-      "image_size": 640
+      "image_size": 640,
+      "backend": "ultralytics",
+      "onnx_model_path": "yolov11n-face.onnx",
+      "num_threads": 2
     }
   }
 }

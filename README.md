@@ -499,6 +499,59 @@ sample and its bounding box. The uploaded JPEG is the **full, uncropped camera f
 MiVOLO FastAPI service is responsible for persisting its processed results and embedded
 image to Excel.
 
+### InsightFace age/gender test server
+
+`pi_inference_insightface.py` keeps the same `/predict` API and image/Excel/retention
+workflow, but uses InsightFace `buffalo_l` for face detection and age/gender inference.
+It reads `insightface_config.json` and writes to separate `predictions_insightface.xlsx`
+and `prediction_images_insightface` outputs, so it can be tested alongside MiVOLO:
+
+```bash
+.venv/bin/uvicorn pi_inference_insightface:app --host 0.0.0.0 --port 8001
+```
+
+Point the client API URL to `http://127.0.0.1:8001/predict` to test it. InsightFace
+does not return a gender probability, so `gender_probability` is `null`.
+
+### IMX500 zone entry/exit counting
+
+`Zone_Entry_Exit_Counting.py` uses `counting_config.json` beside the script. It runs
+IMX500 detections through a nearest-centroid tracker and increments the entry or exit
+count when a tracked center moves into or out of `detection_zone`. The default zone
+covers the full 1280×1280 frame; adjust its polygon to the desired area. Run it with
+`python Zone_Entry_Exit_Counting.py` or pass `--config <path>`. The config sets the
+model, labels to detect, frame size/rate, score threshold, NMS settings, polygon,
+maximum missed detection frames, and maximum centroid matching distance. A newly
+detected object already inside the zone counts as an entry by default. Exit counts
+require the tracker to observe that object's center outside the zone. `--threshold`,
+`--iou`, `--max-detections`, `--fps`, `--model`, and `--classes` can override config
+values. The default YOLO settings normalize model-pixel boxes and use `yx` coordinate
+order; change these if using a model with a different output format. Bbox normalization
+and order are also available as command-line overrides.
+
+### Face detector speed test
+
+`face_detector_testing_and_bech.py` opens the Picamera2 camera 0 by default and displays detected face
+boxes, rolling FPS, per-frame detector inference time, and detector-pipeline time. It
+loads the face model, confidence, image size, backend, and ONNX path from
+`config.json` under `pi_inference.face_detector`. Press `q` or Esc to exit.
+Stop other camera applications (such as `Detection_With_Tracking.py`) before starting
+the benchmark so they do not compete for the camera.
+
+```bash
+python face_detector_testing_and_bech.py
+python face_detector_testing_and_bech.py --camera 1
+python face_detector_testing_and_bech.py --size 640 480
+python face_detector_testing_and_bech.py --source test.mp4
+python face_detector_testing_and_bech.py --backend onnxruntime
+```
+
+The default `ultralytics` backend uses the configured `.pt` model. For ONNX testing,
+set `backend` to `onnxruntime` in `config.json` (or pass `--backend onnxruntime`) and
+provide the converted model at `onnx_model_path`. The ONNX path supports standard
+single-class YOLOv8 raw outputs and Nx6 end-to-end outputs; ONNX inference uses the CPU
+execution provider.
+
 ---
 
 ## 15. Glossary

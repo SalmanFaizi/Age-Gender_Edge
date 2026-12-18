@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""IMX500 person detection + ByteTrack (supervision) + bbox / track-ID overlay.
+"""IMX500 person detection + configurable tracking + bbox / track-ID overlay.
 
 Detection runs on the IMX500 sensor. The camera main stream can be configured at a
 higher resolution than the model's fixed input tensor; IMX500 coordinate conversion
@@ -27,11 +27,6 @@ import cv2
 import numpy as np
 import requests
 import supervision as sv
-
-# supervision removed ByteTrack in 0.31.0 (deprecated since 0.28, now lives in Roboflow's
-# separate `trackers` package, which needs numpy>=2). Install with: pip install "supervision<0.31"
-if not hasattr(sv, "ByteTrack"):
-    sys.exit('This supervision version has no ByteTrack. Run: pip install "supervision<0.31"')
 
 from picamera2 import MappedArray, Picamera2
 from picamera2.devices import IMX500
@@ -71,6 +66,119 @@ mivolo_queue = queue.Queue()
 face_detector = None
 mediapipe_module = None
 overlay_faces = []
+tracker_name = "bytetrack"
+
+
+class CentroidTracker:
+    """Simple nearest-centroid tracker for frame-to-frame person association."""
+
+    def __init__(self, max_disappeared=30, max_distance=100):
+        self.max_disappeared = max_disappeared
+        self.max_distance = max_distance
+        self.next_track_id = 1
+        self.objects = {}
+        self.disappeared = {}
+
+    def update_with_detections(self, detections):
+        boxes = np.asarray(detections.xyxy if len(detections) else [], dtype=np.float32)
+        confidence = (
+            np.asarray(detections.confidence, dtype=np.float32)
+            if detections.confidence is not None and len(detections)
+            else np.asarray([], dtype=np.float32)
+        )
+        class_id = (
+            np.asarray(detections.class_id, dtype=int)
+            if detections.class_id is not None and len(detections)
+            else np.asarray([], dtype=int)
+        )
+
+        if len(boxes) == 0:
+            for object_id in list(self.disappeared):
+                self.disappeared[object_id] += 1
+                if self.disappeared[object_id] > self.max_disappeared:
+                    del self.objects[object_id]
+                    del self.disappeared[object_id]
+            return sv.Detections.empty()
+
+        centroids = np.empty((len(boxes), 2), dtype=np.float32)
+        for index, (x1, y1, x2, y2) in enumerate(boxes):
+            centroids[index] = ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+
+        if not self.objects:
+            tracker_ids = np.arange(1, len(boxes) + 1, dtype=int)
+            for index, object_id in enumerate(tracker_ids):
+                self.objects[int(object_id)] = centroids[index]
+                self.disappeared[int(object_id)] = 0
+            self.next_track_id = len(boxes) + 1
+            return sv.Detections(
+                xyxy=boxes,
+                confidence=confidence,
+                class_id=class_id,
+                tracker_id=tracker_ids,
+            )
+
+        object_ids = list(self.objects)
+        object_centroids = np.asarray(
+            [self.objects[object_id] for object_id in object_ids],
+            dtype=np.float32,
+        )
+        distances = np.linalg.norm(
+            object_centroids[:, np.newaxis, :] - centroids[np.newaxis, :, :],
+            axis=2,
+        )
+        matched_object_rows = set()
+        matched_detection_columns = set()
+        matched_object_columns = {}
+
+        while True:
+            available = [
+                (distances[row, column], row, column)
+                for row in range(len(object_ids))
+                for column in range(len(boxes))
+                if row not in matched_object_rows
+                and column not in matched_detection_columns
+            ]
+            if not available:
+                break
+            distance, row, column = min(available)
+            if distance > self.max_distance:
+                break
+            object_id = object_ids[row]
+            self.objects[object_id] = centroids[column]
+            self.disappeared[object_id] = 0
+            matched_object_rows.add(row)
+            matched_detection_columns.add(column)
+            matched_object_columns[row] = column
+
+        tracker_ids = np.empty(len(boxes), dtype=int)
+        tracker_ids[:] = -1
+        for row, object_id in enumerate(object_ids):
+            if row not in matched_object_rows:
+                self.disappeared[object_id] += 1
+                if self.disappeared[object_id] > self.max_disappeared:
+                    del self.objects[object_id]
+                    del self.disappeared[object_id]
+
+        for row, object_id in enumerate(object_ids):
+            if object_id not in self.objects:
+                continue
+            if row in matched_object_rows:
+                tracker_ids[matched_object_columns[row]] = object_id
+
+        for column in range(len(boxes)):
+            if column not in matched_detection_columns:
+                object_id = self.next_track_id
+                self.next_track_id += 1
+                self.objects[object_id] = centroids[column]
+                self.disappeared[object_id] = 0
+                tracker_ids[column] = object_id
+
+        return sv.Detections(
+            xyxy=boxes,
+            confidence=confidence,
+            class_id=class_id,
+            tracker_id=tracker_ids,
+        )
 
 
 def load_config(path):
@@ -100,6 +208,11 @@ def load_config(path):
     ):
         raise ValueError("image_size must be [width, height] with positive integers")
 
+    threshold = config.get("threshold", 0.1)
+    if type(threshold) not in (int, float) or not 0 <= threshold <= 1:
+        raise ValueError("threshold must be a number in [0, 1]")
+    config["threshold"] = float(threshold)
+
     zone = config.get("detection_zone")
     if not isinstance(zone, dict) or not isinstance(zone.get("points"), list) or len(zone["points"]) < 3:
         raise ValueError("detection_zone.points must contain at least three [x, y] points")
@@ -118,9 +231,40 @@ def load_config(path):
     if not isinstance(timeout, (int, float)) or timeout <= 0:
         raise ValueError("mivolo_timeout_seconds must be a positive number")
 
+    tracker_config = config.get("tracker", {})
+    if not isinstance(tracker_config, dict):
+        raise ValueError("tracker must be an object")
+    tracker_type = tracker_config.get("type", "bytetrack")
+    if tracker_type not in ("bytetrack", "centroid_tracker"):
+        raise ValueError("tracker.type must be 'bytetrack' or 'centroid_tracker'")
+    for key in ("track_activation_threshold", "minimum_matching_threshold"):
+        value = tracker_config.get(key)
+        if value is not None and (type(value) not in (int, float) or not 0 <= value <= 1):
+            raise ValueError(f"tracker.{key} must be a number in [0, 1]")
+    for key in ("lost_track_buffer", "centroid_max_disappeared"):
+        value = tracker_config.get(key)
+        if value is not None and (type(value) is not int or value < 1):
+            raise ValueError(f"tracker.{key} must be a positive integer")
+    centroid_distance = tracker_config.get("centroid_max_distance")
+    if centroid_distance is not None and (
+        type(centroid_distance) not in (int, float) or centroid_distance <= 0
+    ):
+        raise ValueError("tracker.centroid_max_distance must be a positive number")
+    config["tracker"] = tracker_config
+
     face_config = config.get("face_detector")
     if not isinstance(face_config, dict):
         raise ValueError("face_detector must be an object")
+    require_face_center_in_upper_half = face_config.get(
+        "require_face_center_in_upper_half", True
+    )
+    if type(require_face_center_in_upper_half) is not bool:
+        raise ValueError(
+            "face_detector.require_face_center_in_upper_half must be a boolean"
+        )
+    face_config["require_face_center_in_upper_half"] = (
+        require_face_center_in_upper_half
+    )
     model_path = face_config.get("model_path")
     model_url = face_config.get("model_url")
     if not isinstance(model_path, str) or not model_path:
@@ -261,6 +405,12 @@ def assess_frame(frame_bgr, box):
         face_y2 = min(body_crop.shape[0], face.origin_y + face.height)
         if face_x1 >= face_x2 or face_y1 >= face_y2:
             continue
+        face_center_y = (face_y1 + face_y2) / 2
+        if (
+            face_config["require_face_center_in_upper_half"]
+            and face_center_y >= body_crop.shape[0] / 2
+        ):
+            continue
         absolute_box = [
             x1 + face_x1,
             y1 + face_y1,
@@ -298,17 +448,25 @@ def post_mivolo():
         try:
             if job is None:
                 return
-            image, box, track_id = job
+            if len(job) == 3:
+                image, box, track_id = job
+                face_box = None
+            else:
+                image, box, face_box, track_id = job
             if not args.easy_debug_mode:
                 print(
                     f"[mivolo] sending track {track_id}: full-frame JPEG={len(image)} bytes, "
-                    f"body_bbox={box}",
+                    f"body_bbox={box}, face_bbox={face_box}",
                     flush=True,
                 )
             response = requests.post(
                 config["mivolo_api_url"],
                 files={"image": ("frame.jpg", io.BytesIO(image), "image/jpeg")},
-                data={"body_bbox": json.dumps(box), "track_id": str(track_id)},
+                data={
+                    "body_bbox": json.dumps(box),
+                    "face_bbox": json.dumps(face_box) if face_box is not None else "",
+                    "track_id": str(track_id),
+                },
                 timeout=config.get("mivolo_timeout_seconds", 120),
             )
             response.raise_for_status()
@@ -490,7 +648,7 @@ def update_tracks(metadata: dict):
         ]
         debug_log(
             "tracking",
-            f"ByteTrack outputs={len(items)}, inside_detection_zone={len(valid_items)}, "
+            f"{tracker_name} outputs={len(items)}, inside_detection_zone={len(valid_items)}, "
             f"outside_zone_ids={[item[4] for item in excluded]}; visible tracks={visible or 'none'}",
         )
 
@@ -617,7 +775,7 @@ def collect_track_frames(request, items):
                 raise RuntimeError(
                     f"Track {track_id} reached processing threshold without a best frame"
                 )
-            mivolo_queue.put((sample["image"], sample["box"], track_id))
+            mivolo_queue.put((sample["image"], sample["box"], sample.get("face_box"), track_id))
             submitted_track_ids.add(track_id)
             reason = (
                 f"{args.target_frames} qualified frames"
@@ -747,7 +905,7 @@ def get_args():
     )
     # Keep the detector threshold LOW: ByteTrack uses the low-confidence boxes for its second
     # association pass. New tracks only start from boxes above --track-thresh.
-    parser.add_argument("--threshold", type=float, default=0.1, help="Detection threshold (low, for ByteTrack)")
+    parser.add_argument("--threshold", type=float, default=None, help="Detection threshold (low, for ByteTrack); defaults to config['threshold']")
     parser.add_argument("--iou", type=float, default=0.65, help="Set iou threshold")
     parser.add_argument("--max-detections", type=int, default=10, help="Set max detections")
     parser.add_argument("--ignore-dash-labels", action=argparse.BooleanOptionalAction, help="Remove '-' labels ")
@@ -768,9 +926,17 @@ def get_args():
         default=None,
         help="Label names to track (overrides classes in the detection config)",
     )
-    parser.add_argument("--track-thresh", type=float, default=0.4, help="ByteTrack: confidence needed to start/confirm a track")
-    parser.add_argument("--track-buffer", type=int, default=30, help="ByteTrack: frames to keep a lost track alive")
-    parser.add_argument("--match-thresh", type=float, default=0.8, help="ByteTrack: matching threshold")
+    parser.add_argument(
+        "--tracker",
+        choices=["bytetrack", "centroid_tracker"],
+        default=None,
+        help="Tracking algorithm (overrides tracker.type in the detection config)",
+    )
+    parser.add_argument("--track-thresh", type=float, default=None, help="Tracker: confidence needed to start/confirm a track")
+    parser.add_argument("--track-buffer", type=int, default=None, help="Tracker: frames to keep a lost track alive")
+    parser.add_argument("--match-thresh", type=float, default=None, help="ByteTrack: matching threshold")
+    parser.add_argument("--centroid-max-disappeared", type=int, default=None, help="Centroid tracker: frames before removing a lost track")
+    parser.add_argument("--centroid-max-distance", type=float, default=None, help="Centroid tracker: maximum centroid matching distance")
     parser.add_argument("--headless", action="store_true", help="No preview window; print tracks to the console")
     parser.add_argument(
         "--show-face",
@@ -806,6 +972,54 @@ if __name__ == "__main__":
         sys.exit(1)
     if args.target_frames <= 0 or not 0 < args.minimum_valid_ratio <= 1:
         print("--target-frames must be positive and --minimum-valid-ratio must be in (0, 1]", file=sys.stderr)
+        sys.exit(1)
+    if args.threshold is None:
+        args.threshold = config.get("threshold", 0.1)
+
+    tracker_config = config["tracker"]
+    tracker_name = args.tracker or tracker_config.get("type", "bytetrack")
+    args.track_thresh = (
+        args.track_thresh
+        if args.track_thresh is not None
+        else tracker_config.get("track_activation_threshold", 0.4)
+    )
+    args.track_buffer = (
+        args.track_buffer
+        if args.track_buffer is not None
+        else tracker_config.get("lost_track_buffer", 30)
+    )
+    args.match_thresh = (
+        args.match_thresh
+        if args.match_thresh is not None
+        else tracker_config.get("minimum_matching_threshold", 0.6)
+    )
+    args.centroid_max_disappeared = (
+        args.centroid_max_disappeared
+        if args.centroid_max_disappeared is not None
+        else tracker_config.get("centroid_max_disappeared", 30)
+    )
+    args.centroid_max_distance = (
+        args.centroid_max_distance
+        if args.centroid_max_distance is not None
+        else tracker_config.get("centroid_max_distance", 100)
+    )
+    if tracker_name == "centroid_tracker":
+        args.track_buffer = args.centroid_max_disappeared
+
+    if type(args.track_thresh) not in (int, float) or not 0 <= args.track_thresh <= 1:
+        print("--track-thresh must be in [0, 1]", file=sys.stderr)
+        sys.exit(1)
+    if type(args.match_thresh) not in (int, float) or not 0 <= args.match_thresh <= 1:
+        print("--match-thresh must be in [0, 1]", file=sys.stderr)
+        sys.exit(1)
+    if type(args.track_buffer) is not int or args.track_buffer < 1:
+        print("--track-buffer must be a positive integer", file=sys.stderr)
+        sys.exit(1)
+    if type(args.centroid_max_disappeared) is not int or args.centroid_max_disappeared < 1:
+        print("--centroid-max-disappeared must be a positive integer", file=sys.stderr)
+        sys.exit(1)
+    if type(args.centroid_max_distance) not in (int, float) or args.centroid_max_distance <= 0:
+        print("--centroid-max-distance must be positive", file=sys.stderr)
         sys.exit(1)
 
     # This must be called before instantiation of Picamera2
@@ -849,7 +1063,8 @@ if __name__ == "__main__":
             f"class_ids={sorted(keep_ids)}, "
             f"image_size={config['image_size']}, zone={config['detection_zone']['points']}, "
             f"bbox_order={intrinsics.bbox_order}, normalized={intrinsics.bbox_normalization}, "
-            f"threshold={args.threshold}, track_start_threshold={args.track_thresh}, "
+            f"threshold={args.threshold}, tracker={tracker_name}, "
+            f"track_start_threshold={args.track_thresh}, "
             f"MiVOLO target={args.target_frames} inference frames, "
             f"minimum_valid={math.ceil(args.target_frames * args.minimum_valid_ratio)}/"
             f"{args.target_frames}",
@@ -857,12 +1072,24 @@ if __name__ == "__main__":
         )
 
     fps = args.fps or intrinsics.inference_rate or 30
-    tracker = sv.ByteTrack(
-        track_activation_threshold=args.track_thresh,
-        lost_track_buffer=args.track_buffer,
-        minimum_matching_threshold=args.match_thresh,
-        frame_rate=int(fps),
-    )
+    if tracker_name == "bytetrack":
+        if not hasattr(sv, "ByteTrack"):
+            print(
+                'Tracker "bytetrack" is unavailable. Run: pip install "supervision<0.31"',
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        tracker = sv.ByteTrack(
+            track_activation_threshold=args.track_thresh,
+            lost_track_buffer=args.track_buffer,
+            minimum_matching_threshold=args.match_thresh,
+            frame_rate=int(fps),
+        )
+    else:
+        tracker = CentroidTracker(
+            max_disappeared=args.centroid_max_disappeared,
+            max_distance=args.centroid_max_distance,
+        )
 
     try:
         initialize_face_detector()

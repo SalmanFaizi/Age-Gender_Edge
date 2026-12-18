@@ -1,0 +1,66 @@
+{
+  "model_type": "yolo",
+  "models": {
+    "default": "/usr/share/imx500-models/imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk",
+    "yolo": "/usr/share/imx500-models/imx500_network_yolo11n_pp.rpk",
+    "head": "/home/admin/my_project/imx_export_no_nms/rpk_out/network.rpk"
+  },
+  "head_model": "/home/admin/my_project/imx_export_no_nms/rpk_out/network.rpk",
+  "head_labels": "/home/admin/my_project/imx_export_no_nms/labels.txt",
+  "head_classes": ["head"],
+  "classes": ["person"],
+  "image_size": [1280, 1280],
+  "frame_rate": 15,
+  "threshold": 0.2,
+  "iou": 0.65,
+  "max_detections": 10,
+  "detection_zone": {
+    "points": [[0, 0], [1280, 0], [1280, 1280], [0, 1280]]
+  },
+  "counting": {
+    "mode": "entry_exit",
+    "tracker": "bytetrack",
+    "entry_direction": "positive",
+    "line": [[640, 0], [640, 1280]],
+    "line_thickness": 3,
+    "label_thickness": 3,
+    "snapshot_interval_seconds": 90
+  },
+  "database_path": "zone_counting.sqlite3",
+  "attendance": {
+    "timezone": "system-local",
+    "entry_window": {
+      "start": "17:00",
+      "end": "18:30"
+    },
+    "exit_window": {
+      "start": "19:30",
+      "end": "22:00"
+    },
+    "scan_interval_seconds": 30,
+    "scan_duration_seconds": 60,
+    "staff": {
+       "12345678-1234-5678-1234-56789abcdef0": {"name": "Salman", "age": 30},
+       "CC:9B:52:17:34:4B": {"name": "Rock", "age": 25},
+       "6B:6B:4D:4A:9D:B7": {"name": "John", "age": 28}
+    }
+  },
+  "centroid_tracker": {
+    "max_disappeared": 20,
+    "max_distance": 100
+  },
+  "bytetrack_tracker": {
+    "track_high_thresh": 0.25,
+    "track_low_thresh": 0.15,
+    "new_track_thresh": 0.35,
+    "track_buffer": 30,
+    "match_thresh": 0.65,
+    "fuse_score": true
+  },
+  "supabase_creds": {
+    "SUPABASE_URL": "",
+    "SUPABASE_ANON_KEY": "",
+    "DEVICE_ID": "",
+    "DEVICE_KEY": ""
+  }
+}

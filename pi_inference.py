@@ -65,28 +65,33 @@ MAINTENANCE_DB = Path(_config_value("maintenance_db", str, "mivolo_maintenance.s
 face_detector_config = server_config.get("face_detector", {})
 if not isinstance(face_detector_config, dict):
     raise RuntimeError(f"pi_inference.face_detector in {CONFIG_FILE} must be an object")
-FACE_DETECTOR_OPTIONS = {
-    name: face_detector_config.get(name, default)
-    for name, default in (
-        ("mediapipe", True),
-        ("yolo", False),
-        ("opencv", False),
-    )
-}
-if any(type(enabled) is not bool for enabled in FACE_DETECTOR_OPTIONS.values()):
-    raise RuntimeError(
-        f"pi_inference.face_detector.{', '.join(FACE_DETECTOR_OPTIONS)} "
-        f"in {CONFIG_FILE} must be booleans"
-    )
-selected_face_detectors = [
-    name for name, enabled in FACE_DETECTOR_OPTIONS.items() if enabled
-]
-if len(selected_face_detectors) != 1:
-    raise RuntimeError(
-        f"Enable exactly one face detector in pi_inference.face_detector "
-        f"in {CONFIG_FILE}: {', '.join(FACE_DETECTOR_OPTIONS)}"
-    )
-FACE_DETECTOR = selected_face_detectors[0]
+FACE_DETECTION_ENABLED = face_detector_config.get("enabled", True)
+if type(FACE_DETECTION_ENABLED) is not bool:
+    raise RuntimeError("pi_inference.face_detector.enabled must be a boolean")
+FACE_DETECTOR = None
+if FACE_DETECTION_ENABLED:
+    FACE_DETECTOR_OPTIONS = {
+        name: face_detector_config.get(name, default)
+        for name, default in (
+            ("mediapipe", True),
+            ("yolo", False),
+            ("opencv", False),
+        )
+    }
+    if any(type(enabled) is not bool for enabled in FACE_DETECTOR_OPTIONS.values()):
+        raise RuntimeError(
+            f"pi_inference.face_detector.{', '.join(FACE_DETECTOR_OPTIONS)} "
+            f"in {CONFIG_FILE} must be booleans"
+        )
+    selected_face_detectors = [
+        name for name, enabled in FACE_DETECTOR_OPTIONS.items() if enabled
+    ]
+    if len(selected_face_detectors) != 1:
+        raise RuntimeError(
+            f"Enable exactly one face detector in pi_inference.face_detector "
+            f"in {CONFIG_FILE}: {', '.join(FACE_DETECTOR_OPTIONS)}"
+        )
+    FACE_DETECTOR = selected_face_detectors[0]
 FACE_MODEL_PATH = Path(face_detector_config.get("model_path", "yolov11n-face.pt"))
 FACE_CONFIDENCE = face_detector_config.get("confidence", 0.25)
 FACE_IMAGE_SIZE = face_detector_config.get("image_size", 640)
@@ -167,13 +172,48 @@ prediction_queue = queue.Queue(maxsize=MAX_QUEUE_SIZE)
 prediction_worker = None
 retention_stop = Event()
 retention_worker = None
+face_crop_size_cache = {"count": 0, "width": 0.0, "height": 0.0}
+face_crop_size_lock = Lock()
+
+
+def _record_face_crop_size(face_crop: np.ndarray) -> None:
+    height, width = face_crop.shape[:2]
+    if height < 1 or width < 1:
+        return
+    with face_crop_size_lock:
+        count = face_crop_size_cache["count"] + 1
+        face_crop_size_cache["width"] += (
+            width - face_crop_size_cache["width"]
+        ) / count
+        face_crop_size_cache["height"] += (
+            height - face_crop_size_cache["height"]
+        ) / count
+        face_crop_size_cache["count"] = count
+
+
+def _blank_face_crop(dtype: np.dtype) -> np.ndarray:
+    with face_crop_size_lock:
+        if face_crop_size_cache["count"]:
+            width = max(1, round(face_crop_size_cache["width"]))
+            height = max(1, round(face_crop_size_cache["height"]))
+        else:
+            width = height = 1
+    return np.zeros((height, width, 3), dtype=dtype)
 
 
 class PredictionJob:
-    def __init__(self, image_bytes: bytes, filename: str, body_bbox: str, track_id: str):
+    def __init__(
+        self,
+        image_bytes: bytes,
+        filename: str,
+        body_bbox: str,
+        track_id: str,
+        face_bbox: Optional[str] = None,
+    ):
         self.image_bytes = image_bytes
         self.filename = filename
         self.body_bbox = body_bbox
+        self.face_bbox = face_bbox
         self.track_id = track_id
         self.done = Event()
         self.result = None
@@ -186,7 +226,8 @@ async def lifespan(_: FastAPI):
     global prediction_worker, retention_worker
 
     torch.set_num_threads(NUM_THREADS)
-    _initialize_face_detector(FACE_DETECTOR)
+    if FACE_DETECTION_ENABLED:
+        _initialize_face_detector(FACE_DETECTOR)
     model_config = AutoConfig.from_pretrained(
         PYTORCH_MODEL_PATH,
         trust_remote_code=True,
@@ -400,6 +441,43 @@ def _parse_bbox(value: str, image_width: int, image_height: int) -> Tuple[int, i
             status_code=422,
             detail=(
                 f"body_bbox must be a non-empty [x1, y1, x2, y2] box "
+                f"within {image_width}x{image_height}"
+            ),
+        )
+    return x1, y1, x2, y2
+
+
+def _parse_optional_bbox(
+    value: Optional[str],
+    image_width: int,
+    image_height: int,
+    field_name: str,
+) -> Optional[Tuple[int, int, int, int]]:
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        bbox = json.loads(value)
+        if (
+            not isinstance(bbox, list)
+            or len(bbox) != 4
+            or any(type(coord) is not int for coord in bbox)
+        ):
+            raise ValueError
+        x1, y1, x2, y2 = bbox
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{field_name} must be a JSON array of four integers",
+        ) from exc
+
+    if x1 < 0 or y1 < 0 or x2 > image_width or y2 > image_height or x1 >= x2 or y1 >= y2:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"{field_name} must be a non-empty [x1, y1, x2, y2] box "
                 f"within {image_width}x{image_height}"
             ),
         )
@@ -915,12 +993,13 @@ def _retention_worker() -> None:
 def predict(
     image: UploadFile = File(..., description="Full-size image frame"),
     body_bbox: str = Form(..., description="Body box as JSON: [x1, y1, x2, y2]"),
+    face_bbox: str = Form(default="", description="Optional precomputed face box as JSON: [x1, y1, x2, y2]"),
     track_id: str = Form(..., description="Tracking/person ID used to group saved images"),
 ):
     received_at = datetime.now(timezone.utc)
     print(
         f"[{received_at.isoformat()}] Request received: track_id={track_id!r}, "
-        f"filename={image.filename!r}, body_bbox={body_bbox}",
+        f"filename={image.filename!r}, body_bbox={body_bbox}, face_bbox={face_bbox or 'blank'}",
         flush=True,
     )
     track_id = _validate_track_id(track_id)
@@ -930,6 +1009,7 @@ def predict(
             image_bytes=image.file.read(),
             filename=image.filename or "",
             body_bbox=body_bbox,
+            face_bbox=face_bbox or None,
             track_id=track_id,
         )
     finally:
@@ -966,7 +1046,27 @@ def _process_prediction(job: PredictionJob):
     parsed_body_bbox = _parse_bbox(job.body_bbox, width, height)
     x1, y1, x2, y2 = parsed_body_bbox
     body_crop = frame[y1:y2, x1:x2]
-    face_crop, face_bbox = _detect_face(frame, parsed_body_bbox)
+
+    face_bbox = _parse_optional_bbox(job.face_bbox, width, height, "face_bbox")
+    if face_bbox is not None:
+        fx1, fy1, fx2, fy2 = face_bbox
+        fx1 = max(0, min(width, fx1))
+        fy1 = max(0, min(height, fy1))
+        fx2 = max(0, min(width, fx2))
+        fy2 = max(0, min(height, fy2))
+        if fx1 >= fx2 or fy1 >= fy2:
+            face_bbox = None
+            face_crop = None
+        else:
+            face_crop = frame[fy1:fy2, fx1:fx2]
+    elif FACE_DETECTION_ENABLED:
+        face_crop, face_bbox = _detect_face(frame, parsed_body_bbox)
+    else:
+        face_crop = None
+        face_bbox = None
+
+    if face_crop is not None:
+        _record_face_crop_size(face_crop)
 
     analysis_start = datetime.now(timezone.utc)
     request_id = (
@@ -974,7 +1074,9 @@ def _process_prediction(job: PredictionJob):
     )
     try:
         body_input = _prepare_input(body_crop)
-        face_model_crop = face_crop if face_crop is not None else np.zeros_like(body_crop)
+        face_model_crop = (
+            face_crop if face_crop is not None else _blank_face_crop(body_crop.dtype)
+        )
         faces_input = _prepare_input(face_model_crop)
         inference_start = time.perf_counter()
         with inference_lock:

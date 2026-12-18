@@ -2,20 +2,30 @@
   "model_type": "default",
   "models": {
     "default": "/usr/share/imx500-models/imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk",
-    "yolo": "/usr/share/imx500-models/imx500_network_yolo11n.rpk"
+    "yolo": "/usr/share/imx500-models/imx500_network_yolo11n_pp.rpk"
   },
   "classes": ["person"],
   "image_size": [1280, 1280],
+  "threshold": 0.2,
+  "tracker": {
+    "type": "bytetrack",
+    "track_activation_threshold": 0.4,
+    "lost_track_buffer": 30,
+    "minimum_matching_threshold": 0.6,
+    "centroid_max_disappeared": 30,
+    "centroid_max_distance": 100
+  },
   "detection_zone": {
-    "points": [[0, 0], [1280, 0], [1280, 1280], [0, 1280]]
+    "points": [[14,299],[756,292],[780,955],[12,942],[11,302]]
   },
   "mivolo_api_url": "http://127.0.0.1:8000/predict",
   "mivolo_timeout_seconds": 120,
   "face_detector": {
+    "require_face_center_in_upper_half": true,
     "model_path": "~/.cache/mediapipe/face_detector/blaze_face_short_range.tflite",
     "model_url": "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite",
-    "detection_confidence": 0.25,
-    "min_confidence": 0.35,
+    "detection_confidence": 0.45,
+    "min_confidence": 0.45,
     "min_face_size": 12,
     "min_body_width": 64,
     "min_body_height": 96,
